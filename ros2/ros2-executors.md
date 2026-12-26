@@ -1,6 +1,6 @@
-# ROS2 Executors — Single, Multi-threaded, Static, Events
+# ROS 2 Executors — Single, Multi-threaded, Static, Events
 
-An executor is the scheduling engine that drives callback execution in ROS2. Choosing the wrong one — or misconfiguring callback groups alongside it — is one of the most common sources of silent single-threading, subtle deadlocks, and high idle CPU usage in production ROS2 systems.
+An executor is the scheduling engine that drives callback execution in ROS 2. Choosing the wrong one — or misconfiguring callback groups alongside it — is one of the most common sources of silent single-threading, subtle deadlocks, and high idle CPU usage in production ROS 2 systems.
 
 ---
 
@@ -8,24 +8,101 @@ An executor is the scheduling engine that drives callback execution in ROS2. Cho
 
 Every `rclcpp` or `rclpy` node needs something to call its callbacks: subscription handlers, timers, service servers, action servers. That something is an **executor**. It owns a thread pool (or a single thread), polls the underlying DDS middleware for ready events, and dispatches callbacks to whichever thread is available.
 
-ROS2 ships four executors across Humble and Jazzy:
+ROS 2 Jazzy/Rolling ships the following executors in `rclcpp`:
 
-| Executor | Threads | Status |
-|---|---|---|
-| `SingleThreadedExecutor` | 1 | Default; stable |
-| `MultiThreadedExecutor` | N (configurable) | Stable |
-| `StaticSingleThreadedExecutor` | 1 | **Deprecated Jazzy, removed Rolling** |
-| `EventsExecutor` | 1 (+ optional timer thread) | Experimental — `rclcpp::experimental::executors` |
+| Executor | Threads | Availability | Status |
+|---|---|---|---|
+| `SingleThreadedExecutor` | 1 | Humble + | Stable |
+| `MultiThreadedExecutor` | N (configurable) | Humble + | Stable |
+| `StaticSingleThreadedExecutor` | 1 | Humble | **Deprecated Jazzy, removed Rolling** |
+| `EventsCBGExecutor` | N (default: core count, min 2) | Jazzy (rclcpp 28.1.20+) / Rolling | **Stable** (graduated from experimental) |
+| `EventsExecutor` | 1 (+ optional timer thread) | Humble / Jazzy | **Deprecated in Rolling** — superseded by `EventsCBGExecutor` |
 
 **`SingleThreadedExecutor`** serialises all callbacks on one thread in priority order: timers → subscriptions → services → clients. No data races inside callbacks; the safe default for most nodes.
 
 **`MultiThreadedExecutor`** creates a configurable thread pool. Actual parallelism is gated by **callback groups** — simply switching executor type without assigning groups does nothing for throughput (see pitfalls).
 
-**`StaticSingleThreadedExecutor`** skipped rebuilding the wait-set on every iteration by caching entities at `add_node()` time. Its optimisations were upstreamed into the standard executors; the type is formally deprecated in Jazzy and removed in Rolling. Replace with `SingleThreadedExecutor` in any Humble codebase that still uses it.
+**`StaticSingleThreadedExecutor`** skipped rebuilding the wait-set on every iteration by caching entities at `add_node()` time. Its optimisations were upstreamed into the standard executors; the type is formally deprecated in Jazzy and removed in Rolling. Replace with `SingleThreadedExecutor`.
 
-**`EventsExecutor`** replaces the polling wait-set model with an event-driven queue. Rather than repeatedly calling into the middleware layer to ask "is anything ready?", entities push events onto a lock-free queue as they become ready; the executor drains the queue. Benchmarks from irobot-ros show **~75% lower CPU** and **~75% lower latency** versus `SingleThreadedExecutor` on equivalent workloads. It lives under `rclcpp::experimental::executors::EventsExecutor` (available in Jazzy and Rolling; API may change before stabilisation).
+**`EventsCBGExecutor`** is the production event-driven executor as of ROS 2 Jazzy (backported to rclcpp 28.1.20) and ROS 2 Lyrical Luth (Rolling, May 2026). It lives in the stable `rclcpp::executors` namespace. Rather than polling the middleware wait-set, entities push events onto a lock-free queue as they become ready; the executor drains that queue. Benchmarks show **~75% lower idle CPU** and significantly lower latency versus `SingleThreadedExecutor`. "CBG" stands for Callback Group — unlike the older `EventsExecutor`, it supports `add_callback_group()` directly for multi-node and partially-added-node patterns. Contributed by Cellumation GmbH, originally as `cm_executors`.
 
-*(Source: [About Executors — ROS 2 Jazzy docs](https://docs.ros.org/en/jazzy/Concepts/Intermediate/About-Executors.html); [irobot-ros/events-executor — GitHub](https://github.com/irobot-ros/events-executor))*
+**`EventsExecutor`** (`rclcpp::experimental::executors::EventsExecutor`) was the predecessor. It is **deprecated in Rolling** (the header carries a `[[deprecated(...)]]` attribute) and may be removed in a future release. Migrate to `EventsCBGExecutor`.
+
+*(Source: [About Executors — ROS 2 Jazzy docs](https://docs.ros.org/en/jazzy/Concepts/Intermediate/About-Executors.html))*
+
+---
+
+## EventsCBGExecutor — the recommended event-driven executor
+
+### C++ usage
+
+```cpp
+// Available via the main header or the specific include:
+// #include "rclcpp/executors/events_cbg_executor/events_cbg_executor.hpp"
+#include <rclcpp/rclcpp.hpp>
+
+int main(int argc, char ** argv)
+{
+  rclcpp::init(argc, argv);
+  auto node = std::make_shared<rclcpp::Node>("my_node");
+
+  // number_of_threads = 0 → uses hardware_concurrency(), minimum 2
+  rclcpp::executors::EventsCBGExecutor executor(
+    rclcpp::ExecutorOptions(),
+    /*number_of_threads=*/ 0,
+    /*timeout=*/ std::chrono::nanoseconds(-1));
+
+  executor.add_node(node);
+  executor.spin();
+  rclcpp::shutdown();
+}
+```
+
+Constructor signature (from `rclcpp/executors/events_cbg_executor/events_cbg_executor.hpp`, rolling):
+
+```cpp
+namespace rclcpp::executors {
+
+class EventsCBGExecutor : public rclcpp::Executor
+{
+public:
+  explicit EventsCBGExecutor(
+    const rclcpp::ExecutorOptions & options = rclcpp::ExecutorOptions(),
+    size_t number_of_threads = 0,       // 0 = CPU core count, minimum 2
+    std::chrono::nanoseconds timeout = std::chrono::nanoseconds(-1));
+  // ...
+};
+
+}  // namespace rclcpp::executors
+```
+
+Key behavioural properties:
+- **No busy-wait.** Executor thread sleeps until an event is enqueued. Idle CPU drops to near zero.
+- **Multi-threaded by default.** Unlike the old `EventsExecutor` (single-thread + optional timer thread), `EventsCBGExecutor` spins `max(number_of_threads, 2)` worker threads.
+- **`add_callback_group()` support.** Add or remove individual callback groups without attaching a full node — useful for composable node containers.
+- **Same callback-group semantics.** `MutuallyExclusive` and `Reentrant` groups work identically to polling executors.
+- **Jazzy backport.** Available in Jazzy from rclcpp 28.1.20 (check `apt show ros-jazzy-rclcpp`).
+
+### Migrating from EventsExecutor
+
+```cpp
+// BEFORE (deprecated in Rolling):
+#include "rclcpp/experimental/executors/events_executor/events_executor.hpp"
+
+auto executor =
+  std::make_shared<rclcpp::experimental::executors::EventsExecutor>();
+executor->add_node(node);
+executor->spin();
+
+// AFTER (stable):
+#include <rclcpp/rclcpp.hpp>  // or the specific CBG header
+
+rclcpp::executors::EventsCBGExecutor executor;
+executor.add_node(node);
+executor.spin();
+```
+
+The API surface is intentionally similar; the main differences are namespace, the dropped `TimersManager` constructor parameter, and the multi-threaded default.
 
 ---
 
@@ -38,7 +115,7 @@ Callback groups are the second axis of executor control. Every entity (subscript
 | `MutuallyExclusiveCallbackGroup` | At most one callback in the group runs at a time |
 | `ReentrantCallbackGroup` | Multiple callbacks — and multiple instances of the same callback — may run concurrently |
 
-> **Critical default:** a node's built-in default callback group is `MutuallyExclusive`. Using `MultiThreadedExecutor` without assigning any explicit callback groups is functionally identical to `SingleThreadedExecutor` — all callbacks still serialise.
+> **Critical default:** a node's built-in default callback group is `MutuallyExclusive`. Using `MultiThreadedExecutor` or `EventsCBGExecutor` without assigning any explicit callback groups is functionally identical to `SingleThreadedExecutor` — all callbacks still serialise.
 
 *(Source: [Using Callback Groups — ROS 2 Jazzy docs](https://docs.ros.org/en/jazzy/How-To-Guides/Using-callback-groups.html))*
 
@@ -185,27 +262,24 @@ Callbacks from different nodes interleave freely — the executor does not disti
 
 ---
 
-## EventsExecutor (experimental, Jazzy / Rolling)
+## Python EventsExecutor (rclpy — Jazzy / Rolling)
 
-```cpp
-#include "rclcpp/experimental/executors/events_executor/events_executor.hpp"
+An event-driven executor is also available in Python as `rclpy.experimental.EventsExecutor`. It is implemented in C++ and exposed to Python, dropping idle CPU significantly on typical publish/subscribe workloads (community benchmarks show a drop from ~16% to ~6% CPU on a Raspberry Pi 5 running a 100 Hz subscription loop).
 
-auto executor =
-  std::make_shared<rclcpp::experimental::executors::EventsExecutor>();
-executor->add_node(node);
-executor->spin();
+```python
+from rclpy.experimental.executors import EventsExecutor
+import rclpy
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = rclpy.create_node('my_node')
+    executor = EventsExecutor()
+    executor.add_node(node)
+    executor.spin()
+    rclpy.shutdown()
 ```
 
-*(Source: [Class EventsExecutor — rclcpp Rolling API](https://docs.ros.org/en/ros2_packages/rolling/api/rclcpp/generated/classrclcpp_1_1experimental_1_1executors_1_1EventsExecutor.html))*
-
-Key behavioural differences from polling executors:
-
-- **No busy-wait.** The thread sleeps on the queue until an event arrives. Idle CPU drops to near zero versus `SingleThreadedExecutor`'s polling loop.
-- **Timer thread option.** Pass `EventsExecutor(std::make_shared<rclcpp::experimental::executors::TimersManager>())` to process timers on a dedicated thread, keeping timer jitter independent of callback backpressure.
-- **Same callback-group semantics.** `MutuallyExclusive` and `Reentrant` groups work identically to polling executors.
-- **Not yet in stable API.** The header path and class name are under `experimental::executors`. Expect changes before it graduates to `rclcpp::executors`.
-
-The `rosbag2` recorder switched to the related `EventsCBGExecutor` and measured **15–23% less CPU** on average in production benchmarks. ([rosbag2 PR #2472](https://github.com/ros2/rosbag2/pull/2472))
+The `rclpy.experimental.EventsExecutor` is distinct from the deprecated `rclcpp::experimental::executors::EventsExecutor` — the Python class wraps the C++ event-driven infrastructure but is not marked deprecated. API stability follows the `experimental` namespace convention: treat it as stable in Jazzy but watch for changes before Kilted.
 
 ---
 
@@ -224,25 +298,28 @@ For CPU-bound Python workloads (image processing, ML inference), use `multiproce
 
 ## Common pitfalls
 
-**1. `MultiThreadedExecutor` that still runs single-threaded.**  
+**1. Using `EventsExecutor` on Rolling — it is deprecated.**  
+`rclcpp::experimental::executors::EventsExecutor` carries a `[[deprecated(...)]]` attribute in Rolling. The compiler will warn; a future release will remove it. Use `rclcpp::executors::EventsCBGExecutor` instead. The `EventsExecutor` include path (`rclcpp/experimental/executors/events_executor/events_executor.hpp`) is still present but tagged deprecated.
+
+**2. `MultiThreadedExecutor` that still runs single-threaded.**  
 The default callback group is `MutuallyExclusive`. Adding more threads to the executor without assigning `ReentrantCallbackGroup` or separate `MutuallyExclusive` groups to independent callbacks serialises everything. Verify with `htop -H` that multiple threads are actually busy.
 
-**2. Deadlock: synchronous service/action call inside a callback in the same `MutuallyExclusive` group.**  
+**3. Deadlock: synchronous service/action call inside a callback in the same `MutuallyExclusive` group.**  
 A timer callback calls `client->async_send_request()` then waits for the result. The response callback is in the same `MutuallyExclusive` group. The timer holds the group lock; the response callback can never acquire it. Fix: put the request-sending callback and the response-receiving callback in *different* callback groups, or use a `ReentrantCallbackGroup` for both, or avoid synchronous waits entirely. ([rclcpp issue #773](https://github.com/ros2/rclcpp/issues/773))
 
-**3. `spin_until_future_complete` may block forever after the future resolves.**  
+**4. `spin_until_future_complete` may block forever after the future resolves.**  
 If the future is completed by code outside the executor's callback path, no new event wakes the executor thread after the future's done-callback fires — the spin blocks indefinitely. Always set a `timeout_sec` / `timeout_ns`. ([rclcpp issue #1916](https://github.com/ros2/rclcpp/issues/1916))
 
-**4. Callback groups created after `executor.spin()` starts are silently ignored.**  
+**5. Callback groups created after `executor.spin()` starts are silently ignored.**  
 `rclcpp` registers callback groups with the executor's wait-set at node-add time. Groups created dynamically after spinning has begun are not added to the wait-set, so their callbacks never fire. Create all callback groups in the node constructor. ([rclcpp issue #2067](https://github.com/ros2/rclcpp/issues/2067))
 
-**5. Calling `rclpy.spin_once(node)` on a node already attached to an executor.**  
+**6. Calling `rclpy.spin_once(node)` on a node already attached to an executor.**  
 The free function removes and re-attaches the node, severing its existing executor connection. Call `executor.spin_once()` on the executor object itself instead of the free function when mixing manual spin calls with a long-lived executor. ([rclpy issue #1445](https://github.com/ros2/rclpy/issues/1445))
 
-**6. `ReentrantCallbackGroup` without thread-safe shared state.**  
+**7. `ReentrantCallbackGroup` without thread-safe shared state.**  
 If two instances of the same subscription callback run in parallel and both write to a member variable, the result is a data race. Any shared state touched by a `Reentrant` callback must be protected by `std::mutex` / `threading.Lock()`.
 
-**7. Calling `spin_once` or `spin_until_future_complete` inside a callback on `SingleThreadedExecutor`.**  
+**8. Calling `spin_once` or `spin_until_future_complete` inside a callback on `SingleThreadedExecutor`.**  
 This re-enters the executor from inside a callback on the same thread — it deadlocks immediately. Use async patterns (`async_send_request` + done-callback) instead.
 
 ---
@@ -253,6 +330,9 @@ This re-enters the executor from inside a callback on the same thread — it dea
 # Verify executor thread count at runtime
 # Each thread should appear separately in htop -H
 htop -H  # column: COMM → look for your node executable, one row per executor thread
+
+# Check rclcpp version to confirm EventsCBGExecutor availability (Jazzy backport: 28.1.20+)
+apt show ros-jazzy-rclcpp | grep Version
 
 # Python: check which callback group an entity is assigned to at the REPL
 import rclpy
@@ -282,13 +362,14 @@ ros2 run performance_test perf_test -c rclcpp-events-executor ...
 - [About Executors — ROS 2 Jazzy docs](https://docs.ros.org/en/jazzy/Concepts/Intermediate/About-Executors.html) — canonical architecture reference; wait-set model, executor lifecycle, `add_node` semantics
 - [Using Callback Groups — ROS 2 Jazzy docs](https://docs.ros.org/en/jazzy/How-To-Guides/Using-callback-groups.html) — complete deadlock-avoidance guide with C++ and Python worked examples
 - [ros2/examples — `callback_group.py`, rolling branch (GitHub)](https://github.com/ros2/examples/blob/rolling/rclpy/executors/examples_rclpy_executors/callback_group.py) — minimal runnable rclpy executor + callback group demo
-- [irobot-ros/events-executor — GitHub](https://github.com/irobot-ros/events-executor) — EventsExecutor design doc, CPU/latency benchmark methodology and raw numbers
-- [Class EventsExecutor — rclcpp Rolling API](https://docs.ros.org/en/ros2_packages/rolling/api/rclcpp/generated/classrclcpp_1_1experimental_1_1executors_1_1EventsExecutor.html) — header path, constructor options, timer thread configuration
+- [EventsCBGExecutor header — rclcpp rolling (GitHub)](https://github.com/ros2/rclcpp/blob/rolling/rclcpp/include/rclcpp/executors/events_cbg_executor/events_cbg_executor.hpp) — constructor signature, namespace, include path
+- [rclcpp/executors.hpp — rolling (GitHub)](https://github.com/ros2/rclcpp/blob/rolling/rclcpp/include/rclcpp/executors.hpp) — shows EventsCBGExecutor exported at stable level alongside the deprecated EventsExecutor
+- [rosbag2 PR #2472 — switch to EventsCBGExecutor](https://github.com/ros2/rosbag2/pull/2472) — real-world CPU benchmark showing 15–23% reduction in production recorder workloads
+- [irobot-ros/events-executor — GitHub](https://github.com/irobot-ros/events-executor) — original EventsExecutor design doc and CPU/latency benchmark methodology
 - [rclpy.executors module — Jazzy API](https://docs.ros.org/en/ros2_packages/jazzy/api/rclpy/rclpy.executors.html) — full Python executor API: spin, spin_once, spin_until_future_complete signatures
 - [rclcpp issue #773 — sync call deadlock](https://github.com/ros2/rclcpp/issues/773) — original deadlock report and analysis for synchronous service calls inside callbacks
 - [rclcpp issue #1916 — spin_until_future_complete blocks forever](https://github.com/ros2/rclcpp/issues/1916) — edge case and recommended timeout workaround
-- [Improve Executor Performance — ros2/ros2 issue #1395](https://github.com/ros2/ros2/issues/1395) — tracked work that led to StaticSingleThreadedExecutor deprecation and EventsExecutor development
 
 ---
 
-*2026-09-26 | ROS2 versions: Humble / Jazzy*
+*2026-12-26 | ROS 2: Jazzy / Rolling*
