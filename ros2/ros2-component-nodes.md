@@ -10,7 +10,7 @@ In vanilla ROS2 every node lives in its own executable. Inter-node messages go t
 
 **Component nodes** (via `rclcpp_components`) break this coupling. A component is built as a **shared library** rather than an executable. At runtime a host process called a **component container** `dlopen`s one or more component libraries and runs them inside a single executor. From the network perspective the nodes still appear separately — their names, topics, parameters, and services are fully visible on the ROS graph — only the message delivery path changes.
 
-Three container executables ship with `rclcpp_components`:
+Three container executables ship with `rclcpp_components` for **Jazzy/Humble**:
 
 | Executable | Executor | Use case |
 |---|---|---|
@@ -24,6 +24,18 @@ ros2 run rclcpp_components component_container_isolated \
     --use_multi_threaded_executor
 ```
 *(Source: [rclcpp_components/src/component_container_isolated.cpp — ros2/rclcpp, jazzy](https://github.com/ros2/rclcpp/blob/jazzy/rclcpp_components/src/component_container_isolated.cpp))*
+
+> **Rolling (rclcpp_components ≥ 33.x / Lyrical Luth, May 2026):**  
+> `component_container_mt`, `component_container_isolated`, and `component_container_event` have been **removed** ([PR #3447](https://github.com/ros2/rclcpp/pull/3447)). The base `component_container` now accepts `--executor-type` and `--isolated` flags ([PR #3134](https://github.com/ros2/rclcpp/pull/3134)):
+>
+> | Old (Jazzy/Humble) | New (Rolling) |
+> |---|---|
+> | `component_container_mt` | `component_container --executor-type multi-threaded` |
+> | `component_container_isolated` | `component_container --executor-type single-threaded --isolated` |
+> | `component_container_isolated --use_multi_threaded_executor` | `component_container --executor-type multi-threaded --isolated` |
+> | `component_container_event` | `component_container --executor-type events-cbg` |
+>
+> The `--executor-type` and `--isolated` flags are **Rolling-only**; they are not backported to Jazzy.
 
 Components can be loaded **statically** (via a launch file at startup) or **dynamically at runtime** using the `ros2 component load` CLI or the `/ComponentManager/load_node` service — without stopping the container.
 
@@ -54,7 +66,26 @@ rclcpp_components_register_nodes(talker_component "composition::Talker")
 install(TARGETS talker_component DESTINATION lib)
 ```
 
-`rclcpp_components_register_nodes` (plural) registers all plugins in a library for runtime discovery. Use `rclcpp_components_register_node` (singular) if you also want a standalone executable built from the same target.
+The two CMake macros differ in a critical way:
+
+| Macro | What it does |
+|---|---|
+| `rclcpp_components_register_nodes(target "Plugin::Name")` | Registers the plugin in the ament index only — **no standalone executable** is generated |
+| `rclcpp_components_register_node(target PLUGIN "Plugin::Name" EXECUTABLE exe_name)` | Registers the plugin **and** generates a standalone `exe_name` executable from the same library |
+
+Use `register_node` (singular) when you want the component to be runnable both as a composable plugin and as a standalone node:
+
+```cmake
+# Generates both:
+#   - talker_component shared library (loadable into any container)
+#   - talker standalone executable (ros2 run composition talker)
+rclcpp_components_register_node(talker_component
+  PLUGIN "composition::Talker"
+  EXECUTABLE talker
+)
+```
+
+*(Source: [rclcpp_components CMake API — ROS 2 Jazzy docs](https://docs.ros.org/en/jazzy/Tutorials/Intermediate/Writing-a-Composable-Node.html))*
 
 ### package.xml
 
@@ -326,6 +357,9 @@ Each component gets its own dedicated thread. If you load many high-frequency co
 **6. `target_container` in `LoadComposableNodes` must match the node name, not the executable name.**  
 The `target_container` argument is the ROS node name of the container (the `name=` field in the `Node` action, or the value passed to `-r __node:=`), not the executable name `component_container`. A mismatch causes `LoadComposableNodes` to time out silently waiting for a container that never responds.
 
+**7. `register_nodes` (plural) when you actually need a standalone executable.**  
+`rclcpp_components_register_nodes` only writes plugin metadata — it never generates an executable. If you run `ros2 run mypkg mynode` and get `package 'mypkg' not found` or `executable 'mynode' not found`, check whether you used the plural form. Switch to `rclcpp_components_register_node(target PLUGIN "..." EXECUTABLE mynode)` to generate the executable alongside the shared library.
+
 ---
 
 ## Further reading
@@ -335,8 +369,9 @@ The `target_container` argument is the ROS node name of the container (the `name
 - [ros2/demos — composition package, jazzy branch (GitHub)](https://github.com/ros2/demos/tree/jazzy/composition) — full C++ source for Talker, Listener, Server, Client components used throughout the official docs
 - [rclcpp_components source — ros2/rclcpp, jazzy (GitHub)](https://github.com/ros2/rclcpp/tree/jazzy/rclcpp_components) — component_container_isolated implementation, register macros, NodeFactory API
 - [Intra-Process Communications design article — design.ros2.org](https://design.ros2.org/articles/intraprocess_communications.html) — ring buffer design, ownership transfer semantics, when IPC activates vs falls back
-- [About Composition — ROS 2 Humble concepts](https://docs.ros.org/en/humble/Concepts/Intermediate/About-Composition.html) — conceptual overview of the plugin architecture and ament index discovery mechanism
+- [About Composition — ROS 2 Jazzy concepts](https://docs.ros.org/en/jazzy/Concepts/Intermediate/About-Composition.html) — conceptual overview of the plugin architecture and ament index discovery mechanism
+- [Writing a Composable Node (C++) — ROS 2 Jazzy docs](https://docs.ros.org/en/jazzy/Tutorials/Intermediate/Writing-a-Composable-Node.html) — step-by-step: `register_node` vs `register_nodes`, CMake setup, NodeOptions constructor
 
 ---
 
-*2026-08-15 | ROS2 version: Jazzy / Humble*
+*2027-01-02 | ROS 2: Jazzy / Humble / Rolling*
